@@ -63,7 +63,9 @@ The installer also updates existing local T3 Code Antigravity profiles under
 `~/.t3/userdata/providers/antigravity/`. Re-run `dsmnctl install-hooks antigravity`
 after adding a T3 Code Antigravity profile. The installer adds the named
 `dsmn-keep-awake` hook for `SessionStart`, `PreInvocation`, `PreToolUse`, and
-`PostToolUse`. Start a fresh conversation or reconnect the provider if an
+`PostToolUse`. These hooks renew the timer in the background. The tool hook
+immediately hands the permission decision back to Antigravity's normal policy.
+Start a fresh conversation or reconnect the provider if an
 already-running session does not pick up the hooks. The Antigravity CLI lists
 loaded hooks under `/hooks`.
 

@@ -57,6 +57,88 @@ final class AgentHookInstallerTests: XCTestCase {
         XCTAssertTrue(inspection.needsUpdate)
     }
 
+    func testAntigravityToolResponseDoesNotWaitForKeepAwakeScript() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let installer = AgentHookInstaller(homeDirectory: home)
+        _ = try installer.install(targets: [.antigravity])
+        let started = home.appendingPathComponent(".dsmn/started")
+        let release = home.appendingPathComponent(".dsmn/release")
+        defer { FileManager.default.createFile(atPath: release.path, contents: nil) }
+        let stub = """
+        #!/bin/sh
+        cd -- "$(dirname "$0")" || exit 1
+        cat >received
+        touch started
+        for attempt in 1 2 3 4 5; do
+          test -f release && exit 0
+          sleep 1
+        done
+        touch timed-out
+        exit 1
+        """
+        try Data(stub.utf8).write(to: installer.hookScriptPath)
+        let root = try readJSON(home.appendingPathComponent(".gemini/config/hooks.json"))
+        let hook = try XCTUnwrap(root["dsmn-keep-awake"] as? [String: [[String: Any]]])
+        let handlers = try XCTUnwrap(hook["PreToolUse"]?.first?["hooks"] as? [[String: Any]])
+        let command = try XCTUnwrap(handlers.first?["command"] as? String)
+        let task = Process()
+        let input = Pipe()
+        let output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", command]
+        task.standardInput = input
+        task.standardOutput = output
+        let payload = Data(#"{"hookEventName":"PreToolUse"}"#.utf8)
+
+        try task.run()
+        input.fileHandleForWriting.write(payload)
+        try input.fileHandleForWriting.close()
+        let response = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: response) as? [String: String], ["decision": "allow"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: started.deletingLastPathComponent().appendingPathComponent("timed-out").path))
+        let deadline = Date().addingTimeInterval(2)
+        while !FileManager.default.fileExists(atPath: started.path), Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(try Data(contentsOf: started.deletingLastPathComponent().appendingPathComponent("received")), payload)
+    }
+
+    func testAntigravityRefusesToReplaceOrRemoveUnownedEntry() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let path = home.appendingPathComponent(".gemini/config/hooks.json")
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let unrelated = Data(#"{"dsmn-keep-awake":{"SessionStart":[{"command":"./my-setup.sh"}]}}"#.utf8)
+        try unrelated.write(to: path)
+        let installer = AgentHookInstaller(homeDirectory: home)
+
+        XCTAssertThrowsError(try installer.install(targets: [.antigravity]))
+        XCTAssertEqual(try installer.inspect(targets: [.antigravity]).targets.first?.status, .missing)
+        XCTAssertEqual(try installer.uninstall(targets: [.antigravity]).first?.changed, false)
+        XCTAssertEqual(try Data(contentsOf: path), unrelated)
+    }
+
+    func testAntigravityAcceptsT3ProfileAliasToGlobalHooks() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let global = home.appendingPathComponent(".gemini/config/hooks.json")
+        let profile = home.appendingPathComponent(".t3/userdata/providers/antigravity/test-profile/config/hooks.json")
+        try FileManager.default.createDirectory(at: profile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let installer = AgentHookInstaller(homeDirectory: home)
+        _ = try installer.install(targets: [.antigravity])
+        try FileManager.default.removeItem(at: profile)
+        try FileManager.default.createSymbolicLink(at: profile, withDestinationURL: global)
+
+        XCTAssertEqual(try installer.inspect(targets: [.antigravity]).targets.first?.status, .current)
+        XCTAssertEqual(try installer.install(targets: [.antigravity]).first?.changed, false)
+        XCTAssertEqual(try installer.uninstall(targets: [.antigravity]).first?.changed, true)
+        XCTAssertTrue(try readJSON(global).isEmpty)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: profile.path), global.path)
+    }
+
     func testAntigravityInstallationReportsPartialProgress() throws {
         let home = temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }

@@ -546,10 +546,17 @@ public struct AgentHookInstaller: Sendable {
         let edits = try antigravityHookPaths().compactMap { path -> (ConfigurationFile, Data)? in
             let file = try ConfigurationFile(path: path)
             var root = try file.jsonObject()
+            let existing = root[name]
+            let ownsEntry = isDsmnAntigravityHook(existing)
             if let definition {
-                guard !jsonEquals(root[name] as? [String: Any] ?? [:], definition) else { return nil }
+                if let existing {
+                    guard ownsEntry else {
+                        throw ConfigurationFile.Failure(path: path, reason: "a user hook already uses the name \(name)")
+                    }
+                    guard !jsonEquals(existing as? [String: Any] ?? [:], definition) else { return nil }
+                }
             } else {
-                guard root[name] != nil else { return nil }
+                guard ownsEntry else { return nil }
             }
             root[name] = definition
             var data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -602,7 +609,10 @@ public struct AgentHookInstaller: Sendable {
                 return nil
             }
             guard directory.isDirectory == true, directory.isSymbolicLink == false else { return nil }
-            return config.appendingPathComponent("hooks.json")
+            let hooks = config.appendingPathComponent("hooks.json")
+            // T3 users can share the global hooks file with a profile.
+            if hooks.resolvingSymlinksInPath() == global.resolvingSymlinksInPath() { return nil }
+            return hooks
         }
         return [global] + profileHooks
     }
@@ -870,7 +880,7 @@ public struct AgentHookInstaller: Sendable {
             let status: AgentHookComponentStatus
             if definitions.allSatisfy({ jsonEquals($0 as? [String: Any] ?? [:], expected) }) {
                 status = .current
-            } else if definitions.contains(where: { $0 != nil }) {
+            } else if definitions.contains(where: isDsmnAntigravityHook) {
                 status = .outdated
             } else {
                 status = .missing
@@ -1201,13 +1211,42 @@ public struct AgentHookInstaller: Sendable {
         return "DSMN_HOOK_AGENT=\(shellSingleQuoted(agent)) DSMN_HOOK_EVENT=\(shellSingleQuoted(eventName)) \(shellSingleQuoted(hookScriptPath.path))"
     }
 
+    private func isDsmnAntigravityHook(_ entry: Any?) -> Bool {
+        guard var entry = entry as? [String: Any] else { return false }
+        if let enabled = entry.removeValue(forKey: "enabled"), !(enabled is Bool) { return false }
+        guard !entry.isEmpty else { return false }
+        return entry.allSatisfy { event, value in
+            guard let groups = value as? [[String: Any]], !groups.isEmpty else { return false }
+            return groups.allSatisfy { group in
+                let handlers: [[String: Any]]
+                switch event {
+                case "SessionStart", "PreInvocation":
+                    handlers = [group]
+                case "PreToolUse", "PostToolUse":
+                    handlers = group["hooks"] as? [[String: Any]] ?? []
+                default:
+                    return false
+                }
+                return !handlers.isEmpty && handlers.allSatisfy { handler in
+                    guard let command = handler["command"] as? String else { return false }
+                    let marker = command.lowercased()
+                    return command.contains("dsmn-agent-hook.sh") &&
+                        (marker.contains("dsmn_hook_agent='antigravity'") || marker.contains("dsmn_hook_agent=antigravity "))
+                }
+            }
+        }
+    }
+
     private func antigravityHookDefinition() -> [String: Any] {
         var definition: [String: Any] = [:]
         for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"] {
             let command = hookCommand(target: .antigravity, eventName: event)
-            // Antigravity reads the hook's stdout as a JSON response.
+            // Preserve stdin for the detached renewal and leave Antigravity's response pipe with the foreground shell.
             let response = event == "PreToolUse" ? #"{"decision":"allow"}"# : "{}"
-            let handler = ["type": "command", "command": "\(command) >/dev/null 2>&1; /usr/bin/printf '%s' '\(response)'"]
+            let handler = [
+                "type": "command",
+                "command": "exec 3<&0; \(command) <&3 3<&- >/dev/null 2>&1 & /usr/bin/printf '%s' '\(response)'"
+            ]
             switch event {
             case "PreToolUse", "PostToolUse":
                 definition[event] = [["matcher": "*", "hooks": [handler]]]
