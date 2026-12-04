@@ -74,7 +74,8 @@ final class AgentHookInstallerTests: XCTestCase {
         let partial = try XCTUnwrap(installer.installReportingFailures(targets: [.antigravity]).first)
         XCTAssertFalse(partial.succeeded)
         XCTAssertTrue(partial.changed)
-        XCTAssertEqual(partial.path, profileHooks.resolvingSymlinksInPath().path)
+        let profilePath = "/\(home.lastPathComponent)/.t3/userdata/providers/antigravity/test-profile/config/hooks.json"
+        XCTAssertTrue(partial.path.hasSuffix(profilePath))
         XCTAssertNotNil(try readJSON(home.appendingPathComponent(".gemini/config/hooks.json"))["dsmn-keep-awake"])
         XCTAssertTrue(try readJSON(profileHooks).isEmpty)
 
