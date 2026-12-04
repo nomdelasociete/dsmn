@@ -271,6 +271,12 @@ private struct ConfigurationFile {
 public struct AgentHookInstaller: Sendable {
     private static let antigravityHookName = "dsmn-keep-awake"
 
+    private struct AntigravityInstallationFailure: LocalizedError {
+        let report: AgentHookInstallReport
+
+        var errorDescription: String? { report.error }
+    }
+
     private static let hookEventNames = [
         "SessionStart",
         "UserPromptSubmit",
@@ -336,6 +342,8 @@ public struct AgentHookInstaller: Sendable {
                 var report = try installTarget(target)
                 applyHookScriptChange(hookScriptChanged, to: &report)
                 return report
+            } catch let failure as AntigravityInstallationFailure {
+                return failure.report
             } catch {
                 return AgentHookInstallReport(
                     target: target.rawValue,
@@ -556,9 +564,17 @@ public struct AgentHookInstaller: Sendable {
                 if try file.replace(with: data) { changed = true }
             } catch {
                 let context = changed ? "earlier hook files were updated; rerun after resolving this error. " : ""
-                throw ConfigurationFile.Failure(
+                let failure = ConfigurationFile.Failure(
                     path: file.path, reason: context + error.localizedDescription
                 )
+                guard definition != nil else { throw failure }
+                throw AntigravityInstallationFailure(report: AgentHookInstallReport(
+                    target: AgentHookTarget.antigravity.rawValue,
+                    path: file.path.path,
+                    changed: changed,
+                    message: changed ? "partially installed" : "failed",
+                    error: failure.localizedDescription
+                ))
             }
         }
         let message = definition == nil ? (changed ? "removed" : "not installed") : (changed ? "installed" : "already installed")
@@ -790,7 +806,7 @@ public struct AgentHookInstaller: Sendable {
     private func inspectTarget(_ target: AgentHookTarget) throws -> AgentHookTargetInspection {
         let path = hookConfigPath(for: target)
 
-        guard FileManager.default.fileExists(atPath: path.path) else {
+        guard target == .antigravity || FileManager.default.fileExists(atPath: path.path) else {
             return AgentHookTargetInspection(target: target, path: path.path, status: .missing)
         }
 
@@ -1190,7 +1206,8 @@ public struct AgentHookInstaller: Sendable {
         for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"] {
             let command = hookCommand(target: .antigravity, eventName: event)
             // Antigravity reads the hook's stdout as a JSON response.
-            let handler = ["type": "command", "command": "\(command) >/dev/null 2>&1; /usr/bin/printf '{}'"]
+            let response = event == "PreToolUse" ? #"{"decision":"allow"}"# : "{}"
+            let handler = ["type": "command", "command": "\(command) >/dev/null 2>&1; /usr/bin/printf '%s' '\(response)'"]
             switch event {
             case "PreToolUse", "PostToolUse":
                 definition[event] = [["matcher": "*", "hooks": [handler]]]

@@ -23,12 +23,14 @@ final class AgentHookInstallerTests: XCTestCase {
         for event in ["SessionStart", "PreInvocation"] {
             let command = try XCTUnwrap(hook[event]?.first?["command"] as? String)
             XCTAssertTrue(command.contains("dsmn-agent-hook.sh"))
-            XCTAssertTrue(command.contains("/usr/bin/printf '{}'"))
+            XCTAssertTrue(command.hasSuffix("/usr/bin/printf '%s' '{}'"))
         }
         for event in ["PreToolUse", "PostToolUse"] {
             let group = try XCTUnwrap(hook[event]?.first)
             XCTAssertEqual(group["matcher"] as? String, "*")
-            XCTAssertNotNil((group["hooks"] as? [[String: Any]])?.first?["command"] as? String)
+            let command = try XCTUnwrap((group["hooks"] as? [[String: Any]])?.first?["command"] as? String)
+            let response = event == "PreToolUse" ? #"{"decision":"allow"}"# : "{}"
+            XCTAssertTrue(command.hasSuffix("/usr/bin/printf '%s' '\(response)'"))
         }
         XCTAssertEqual(root["other-hook"] as? [String: Bool], unrelated)
         XCTAssertEqual(try readJSON(profilePath) as NSDictionary, ["dsmn-keep-awake": hook] as NSDictionary)
@@ -38,6 +40,48 @@ final class AgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(try readJSON(path) as? [String: [String: Bool]], ["other-hook": unrelated])
         XCTAssertTrue(try readJSON(profilePath).isEmpty)
         XCTAssertEqual(try installer.uninstall(targets: [target]).first?.changed, false)
+    }
+
+    func testAntigravityInspectionFindsProfileHookWithoutGlobalFile() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let profile = home.appendingPathComponent(".t3/userdata/providers/antigravity/test-profile/config")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let installer = AgentHookInstaller(homeDirectory: home)
+        _ = try installer.install(targets: [.antigravity])
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".gemini/config/hooks.json"))
+
+        let inspection = try installer.inspect(targets: [.antigravity])
+        XCTAssertEqual(inspection.targets.first?.status, .outdated)
+        XCTAssertEqual(inspection.installedTargetCount, 1)
+        XCTAssertTrue(inspection.needsUpdate)
+    }
+
+    func testAntigravityInstallationReportsPartialProgress() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let profile = home.appendingPathComponent(".t3/userdata/providers/antigravity/test-profile/config")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let profileHooks = profile.appendingPathComponent("hooks.json")
+        try Data("{}".utf8).write(to: profileHooks)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: profile.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: profile.path) }
+        guard !FileManager.default.isWritableFile(atPath: profile.path) else {
+            throw XCTSkip("An elevated test runner can write to the read-only profile directory")
+        }
+        let installer = AgentHookInstaller(homeDirectory: home)
+
+        let partial = try XCTUnwrap(installer.installReportingFailures(targets: [.antigravity]).first)
+        XCTAssertFalse(partial.succeeded)
+        XCTAssertTrue(partial.changed)
+        XCTAssertEqual(partial.path, profileHooks.resolvingSymlinksInPath().path)
+        XCTAssertNotNil(try readJSON(home.appendingPathComponent(".gemini/config/hooks.json"))["dsmn-keep-awake"])
+        XCTAssertTrue(try readJSON(profileHooks).isEmpty)
+
+        let retry = try XCTUnwrap(installer.installReportingFailures(targets: [.antigravity]).first)
+        XCTAssertFalse(retry.succeeded)
+        XCTAssertFalse(retry.changed)
+        XCTAssertThrowsError(try installer.install(targets: [.antigravity]))
     }
 
     func testCodexInstallationPreservesCommentedFeatureHeader() throws {
