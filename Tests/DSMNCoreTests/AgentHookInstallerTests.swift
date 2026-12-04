@@ -3,6 +3,43 @@ import TOMLKit
 @testable import DSMNCore
 
 final class AgentHookInstallerTests: XCTestCase {
+    func testAntigravityHookLifecyclePreservesOtherNamedHooks() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let path = home.appendingPathComponent(".gemini/config/hooks.json")
+        let profilePath = home.appendingPathComponent(".t3/userdata/providers/antigravity/test-profile/config/hooks.json")
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: profilePath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let unrelated = ["enabled": false]
+        try Data(#"{"other-hook":{"enabled":false}}"#.utf8).write(to: path)
+        let installer = AgentHookInstaller(homeDirectory: home)
+        let target = try AgentHookTarget.parse("antigravity")
+
+        XCTAssertEqual(try installer.inspect(targets: [target]).targets.first?.status, .missing)
+        XCTAssertEqual(try installer.install(targets: [target]).first?.changed, true)
+        let root = try readJSON(path)
+        let hook = try XCTUnwrap(root["dsmn-keep-awake"] as? [String: [[String: Any]]])
+        XCTAssertEqual(Set(hook.keys), ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"])
+        for event in ["SessionStart", "PreInvocation"] {
+            let command = try XCTUnwrap(hook[event]?.first?["command"] as? String)
+            XCTAssertTrue(command.contains("dsmn-agent-hook.sh"))
+            XCTAssertTrue(command.contains("/usr/bin/printf '{}'"))
+        }
+        for event in ["PreToolUse", "PostToolUse"] {
+            let group = try XCTUnwrap(hook[event]?.first)
+            XCTAssertEqual(group["matcher"] as? String, "*")
+            XCTAssertNotNil((group["hooks"] as? [[String: Any]])?.first?["command"] as? String)
+        }
+        XCTAssertEqual(root["other-hook"] as? [String: Bool], unrelated)
+        XCTAssertEqual(try readJSON(profilePath) as NSDictionary, ["dsmn-keep-awake": hook] as NSDictionary)
+        XCTAssertEqual(try installer.inspect(targets: [target]).targets.first?.status, .current)
+        XCTAssertEqual(try installer.install(targets: [target]).first?.changed, false)
+        XCTAssertEqual(try installer.uninstall(targets: [target]).first?.changed, true)
+        XCTAssertEqual(try readJSON(path) as? [String: [String: Bool]], ["other-hook": unrelated])
+        XCTAssertTrue(try readJSON(profilePath).isEmpty)
+        XCTAssertEqual(try installer.uninstall(targets: [target]).first?.changed, false)
+    }
+
     func testCodexInstallationPreservesCommentedFeatureHeader() throws {
         let home = temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -272,7 +309,7 @@ final class AgentHookInstallerTests: XCTestCase {
         let installer = AgentHookInstaller(homeDirectory: home, dsmnctlPath: "/Applications/dsmn.app/Contents/Library/Helpers/dsmnctl")
         let reports = try installer.install()
 
-        XCTAssertEqual(Set(reports.map(\.target)), Set(["claude", "cursor", "codex", "grok", "pi"]))
+        XCTAssertEqual(Set(reports.map(\.target)), Set(AgentHookTarget.allCases.map(\.rawValue)))
         let hookScriptURL = home.appendingPathComponent(".dsmn/dsmn-agent-hook.sh")
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: hookScriptURL.path))
         let hookScript = try String(contentsOf: hookScriptURL, encoding: .utf8)
@@ -408,16 +445,16 @@ final class AgentHookInstallerTests: XCTestCase {
         }
 
         let installer = AgentHookInstaller(homeDirectory: home, dsmnctlPath: "/tmp/dsmnctl")
-        _ = try installer.install(targets: [.claude, .cursor, .codex, .grok, .pi])
+        _ = try installer.install()
 
         let inspection = try installer.inspect()
 
         XCTAssertTrue(inspection.isCurrent)
         XCTAssertFalse(inspection.needsUpdate)
         XCTAssertEqual(inspection.hookScriptStatus, .current)
-        XCTAssertEqual(inspection.currentTargetCount, 5)
-        XCTAssertEqual(inspection.installedTargetCount, 5)
-        XCTAssertEqual(inspection.targets.map(\.status), [.current, .current, .current, .current, .current])
+        XCTAssertEqual(inspection.currentTargetCount, AgentHookTarget.allCases.count)
+        XCTAssertEqual(inspection.installedTargetCount, AgentHookTarget.allCases.count)
+        XCTAssertTrue(inspection.targets.allSatisfy { $0.status == .current })
     }
 
     func testInspectReportsOutdatedSharedHookScript() throws {
@@ -453,7 +490,7 @@ final class AgentHookInstallerTests: XCTestCase {
         }
 
         let installer = AgentHookInstaller(homeDirectory: home, dsmnctlPath: "/tmp/dsmnctl")
-        _ = try installer.install(targets: [.claude, .cursor, .codex, .grok, .pi])
+        _ = try installer.install()
 
         let hookScriptURL = home.appendingPathComponent(".dsmn/dsmn-agent-hook.sh")
         try "#!/usr/bin/env bash\n/usr/bin/caffeinate -is -t 600\n".write(
@@ -463,7 +500,7 @@ final class AgentHookInstallerTests: XCTestCase {
         )
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookScriptURL.path)
 
-        let reports = installer.installReportingFailures(targets: [.claude, .cursor, .codex, .grok, .pi])
+        let reports = installer.installReportingFailures()
 
         XCTAssertTrue(reports.allSatisfy(\.succeeded))
         XCTAssertTrue(reports.allSatisfy(\.changed))
@@ -600,6 +637,7 @@ final class AgentHookInstallerTests: XCTestCase {
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".grok/hooks/dsmn.json").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".pi/agent/extensions/dsmn.ts").path))
+        XCTAssertNil(try readJSON(home.appendingPathComponent(".gemini/config/hooks.json"))["dsmn-keep-awake"])
         XCTAssertTrue(hookCommands(in: try readJSON(home.appendingPathComponent(".cursor/hooks.json")))
             .filter { $0.contains("dsmn-agent-hook.sh") }.isEmpty)
     }

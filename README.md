@@ -15,7 +15,7 @@ launch at login are optional. Updates are delivered through Sparkle.
 ## What it does
 
 - A menu bar timer, configurable presets, and Stop.
-- Hooks for Claude Code, Cursor, Codex, Grok Build, and Pi that renew a bounded
+- Hooks for Claude Code, Cursor, Codex, Grok Build, Pi, and Antigravity that renew a bounded
   awake timer while work happens.
 - A local CLI and optional [Raycast extension](raycast/README.md).
 - Doctor and Why Awake diagnostics for helper, power, and agent activity.

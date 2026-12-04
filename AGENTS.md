@@ -55,6 +55,7 @@ helper owns the actual power-management operation.
 - Codex
 - Grok Build
 - Pi
+- Antigravity (CLI, app, and IDE, including T3 Code's Antigravity provider)
 
 Full uninstall (`all` or no target) also removes `~/.dsmn/dsmn-agent-hook.sh`.
 The menu exposes full uninstall from **About dsmn → Remove Agent Hooks…** (not a
@@ -125,7 +126,8 @@ Wrong approach: removing `PreToolUse` / `PostToolUse` from
 ### Hook uninstall (#17 / PR #55)
 
 `AgentHookInstaller.uninstall` is symmetric to `install` for Claude/Codex JSON,
-Cursor `hooks.json`, Grok `dsmn.json`, Pi `dsmn.ts`, and (on full uninstall)
+Cursor `hooks.json`, Grok `dsmn.json`, Pi `dsmn.ts`, Antigravity's named hook in
+`~/.gemini/config/hooks.json`, and (on full uninstall)
 `~/.dsmn/dsmn-agent-hook.sh`.
 
 - **Per-hook removal inside groups** — Claude/Codex events can share one JSON

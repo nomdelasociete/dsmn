@@ -7,6 +7,7 @@ public enum AgentHookTarget: String, CaseIterable, Codable, Hashable, Sendable {
     case codex
     case grok
     case pi
+    case antigravity
 
     public var displayName: String {
         switch self {
@@ -20,6 +21,8 @@ public enum AgentHookTarget: String, CaseIterable, Codable, Hashable, Sendable {
             "Grok Build"
         case .pi:
             "Pi"
+        case .antigravity:
+            "Antigravity"
         }
     }
 
@@ -35,6 +38,8 @@ public enum AgentHookTarget: String, CaseIterable, Codable, Hashable, Sendable {
             "Grok"
         case .pi:
             "Pi"
+        case .antigravity:
+            "Antigravity"
         }
     }
 
@@ -174,7 +179,7 @@ public struct AgentHookSetupInspection: Codable, Equatable, Sendable {
 }
 
 /// A snapshot for one atomic replacement, not a transaction with another process.
-private struct CodexConfigurationFile {
+private struct ConfigurationFile {
     struct Failure: LocalizedError {
         let path: URL
         let reason: String
@@ -220,6 +225,14 @@ private struct CodexConfigurationFile {
         return text
     }
 
+    func jsonObject() throws -> [String: Any] {
+        guard let data else { return [:] }
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw Failure(path: path, reason: "invalid JSON object; existing configuration was not written")
+        }
+        return root
+    }
+
     func verifyUnchanged() throws {
         let current = try Self(path: path)
         guard current.data == data, current.fileNumber == fileNumber,
@@ -247,7 +260,7 @@ private struct CodexConfigurationFile {
             throw Failure(path: path, reason: "could not stage configuration replacement; existing file was not written")
         }
         try verifyUnchanged()
-        // The final check detects observed edits; it cannot lock out Codex's own writer.
+        // The final check detects observed edits; it cannot lock out another writer.
         guard rename(staged.path, path.path) == 0 else {
             throw Failure(path: path, reason: "could not replace configuration; existing file was not written")
         }
@@ -256,6 +269,8 @@ private struct CodexConfigurationFile {
 }
 
 public struct AgentHookInstaller: Sendable {
+    private static let antigravityHookName = "dsmn-keep-awake"
+
     private static let hookEventNames = [
         "SessionStart",
         "UserPromptSubmit",
@@ -356,6 +371,8 @@ public struct AgentHookInstaller: Sendable {
             return try installGrokHook()
         case .pi:
             return try installPiHook()
+        case .antigravity:
+            return try updateAntigravityHook(definition: antigravityHookDefinition())
         }
     }
 
@@ -372,6 +389,8 @@ public struct AgentHookInstaller: Sendable {
                 return try uninstallGrokHook()
             case .pi:
                 return try uninstallPiHook()
+            case .antigravity:
+                return try updateAntigravityHook(definition: nil)
             }
         }
 
@@ -443,15 +462,15 @@ public struct AgentHookInstaller: Sendable {
     private func installCodexHook() throws -> AgentHookInstallReport {
         let directory = homeDirectory.appendingPathComponent(".codex", isDirectory: true)
         let path = directory.appendingPathComponent("hooks.json")
-        let hooksFile = try CodexConfigurationFile(path: path)
-        let featureFile = try CodexConfigurationFile(path: directory.appendingPathComponent("config.toml"))
+        let hooksFile = try ConfigurationFile(path: path)
+        let featureFile = try ConfigurationFile(path: directory.appendingPathComponent("config.toml"))
         var root = try readCodexJSONObject(hooksFile)
         let originalFeatureText = try featureFile.text()
         let featureText: String
         do {
             featureText = try CodexFeatureConfiguration.enablingHooks(in: originalFeatureText)
         } catch {
-            throw CodexConfigurationFile.Failure(path: featureFile.path, reason: error.localizedDescription)
+            throw ConfigurationFile.Failure(path: featureFile.path, reason: error.localizedDescription)
         }
         let hooksChanged = try installHook(into: &root, target: .codex)
         var hooksData = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -511,6 +530,65 @@ public struct AgentHookInstaller: Sendable {
             changed: changed,
             message: changed ? "installed" : "already installed"
         )
+    }
+
+    private func updateAntigravityHook(definition: [String: Any]?) throws -> AgentHookInstallReport {
+        let path = hookConfigPath(for: .antigravity)
+        let name = Self.antigravityHookName
+        let edits = try antigravityHookPaths().compactMap { path -> (ConfigurationFile, Data)? in
+            let file = try ConfigurationFile(path: path)
+            var root = try file.jsonObject()
+            if let definition {
+                guard !jsonEquals(root[name] as? [String: Any] ?? [:], definition) else { return nil }
+            } else {
+                guard root[name] != nil else { return nil }
+            }
+            root[name] = definition
+            var data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            data.append(10)
+            return (file, data)
+        }
+
+        var changed = false
+        for (file, data) in edits {
+            do {
+                try FileManager.default.createDirectory(at: file.path.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if try file.replace(with: data) { changed = true }
+            } catch {
+                let context = changed ? "earlier hook files were updated; rerun after resolving this error. " : ""
+                throw ConfigurationFile.Failure(
+                    path: file.path, reason: context + error.localizedDescription
+                )
+            }
+        }
+        let message = definition == nil ? (changed ? "removed" : "not installed") : (changed ? "installed" : "already installed")
+        return AgentHookInstallReport(target: AgentHookTarget.antigravity.rawValue, path: path.path, changed: changed, message: message)
+    }
+
+    private func antigravityHookPaths() throws -> [URL] {
+        let global = hookConfigPath(for: .antigravity)
+        let profiles = homeDirectory.appendingPathComponent(".t3/userdata/providers/antigravity", isDirectory: true)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(at: profiles, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return [global]
+        }
+        let profileHooks = try entries.sorted { $0.path < $1.path }.compactMap { entry -> URL? in
+            let profile = try entry.resourceValues(forKeys: keys)
+            guard profile.isDirectory == true, profile.isSymbolicLink == false else { return nil }
+            let config = entry.appendingPathComponent("config", isDirectory: true)
+            let directory: URLResourceValues
+            do {
+                directory = try config.resourceValues(forKeys: keys)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                return nil
+            }
+            guard directory.isDirectory == true, directory.isSymbolicLink == false else { return nil }
+            return config.appendingPathComponent("hooks.json")
+        }
+        return [global] + profileHooks
     }
 
     private func installPiHook() throws -> AgentHookInstallReport {
@@ -718,13 +796,13 @@ public struct AgentHookInstaller: Sendable {
 
         switch target {
         case .codex:
-            let root = try readCodexJSONObject(CodexConfigurationFile(path: path))
-            let configuration = try CodexConfigurationFile(path: homeDirectory.appendingPathComponent(".codex/config.toml"))
+            let root = try readCodexJSONObject(ConfigurationFile(path: path))
+            let configuration = try ConfigurationFile(path: homeDirectory.appendingPathComponent(".codex/config.toml"))
             let enabled: Bool
             do {
                 enabled = try CodexFeatureConfiguration.hooksEnabled(in: configuration.text())
             } catch {
-                throw CodexConfigurationFile.Failure(path: configuration.path, reason: error.localizedDescription)
+                throw ConfigurationFile.Failure(path: configuration.path, reason: error.localizedDescription)
             }
             let status: AgentHookComponentStatus
             if hasCurrentHookConfiguration(in: root, target: target), enabled {
@@ -768,6 +846,20 @@ public struct AgentHookInstaller: Sendable {
             }
 
             return AgentHookTargetInspection(target: target, path: path.path, status: .missing)
+        case .antigravity:
+            let definitions = try antigravityHookPaths().map { path in
+                try ConfigurationFile(path: path).jsonObject()[Self.antigravityHookName]
+            }
+            let expected = antigravityHookDefinition()
+            let status: AgentHookComponentStatus
+            if definitions.allSatisfy({ jsonEquals($0 as? [String: Any] ?? [:], expected) }) {
+                status = .current
+            } else if definitions.contains(where: { $0 != nil }) {
+                status = .outdated
+            } else {
+                status = .missing
+            }
+            return AgentHookTargetInspection(target: target, path: path.path, status: status)
         }
     }
 
@@ -790,6 +882,8 @@ public struct AgentHookInstaller: Sendable {
                 .appendingPathComponent("agent", isDirectory: true)
                 .appendingPathComponent("extensions", isDirectory: true)
                 .appendingPathComponent("dsmn.ts")
+        case .antigravity:
+            homeDirectory.appendingPathComponent(".gemini/config/hooks.json")
         }
     }
 
@@ -1091,6 +1185,22 @@ public struct AgentHookInstaller: Sendable {
         return "DSMN_HOOK_AGENT=\(shellSingleQuoted(agent)) DSMN_HOOK_EVENT=\(shellSingleQuoted(eventName)) \(shellSingleQuoted(hookScriptPath.path))"
     }
 
+    private func antigravityHookDefinition() -> [String: Any] {
+        var definition: [String: Any] = [:]
+        for event in ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"] {
+            let command = hookCommand(target: .antigravity, eventName: event)
+            // Antigravity reads the hook's stdout as a JSON response.
+            let handler = ["type": "command", "command": "\(command) >/dev/null 2>&1; /usr/bin/printf '{}'"]
+            switch event {
+            case "PreToolUse", "PostToolUse":
+                definition[event] = [["matcher": "*", "hooks": [handler]]]
+            default:
+                definition[event] = [handler]
+            }
+        }
+        return definition
+    }
+
     private func piExtension() -> String {
         let hookPath = jsonStringLiteral(hookScriptPath.path)
 
@@ -1158,16 +1268,13 @@ public struct AgentHookInstaller: Sendable {
         try payload.write(to: path, atomically: true, encoding: .utf8)
     }
 
-    private func readCodexJSONObject(_ file: CodexConfigurationFile) throws -> [String: Any] {
-        guard let data = file.data else { return [:] }
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            throw CodexConfigurationFile.Failure(path: file.path, reason: "invalid JSON object; existing configuration was not written")
-        }
+    private func readCodexJSONObject(_ file: ConfigurationFile) throws -> [String: Any] {
+        let root = try file.jsonObject()
         if let value = root["hooks"] {
             guard let hooks = value as? [String: Any], Self.hookEventNames.allSatisfy({ event in
                 hooks[event] == nil || hooks[event] is [[String: Any]]
             }) else {
-                throw CodexConfigurationFile.Failure(path: file.path, reason: "unsupported hooks JSON structure; existing configuration was not written")
+                throw ConfigurationFile.Failure(path: file.path, reason: "unsupported hooks JSON structure; existing configuration was not written")
             }
         }
         return root
@@ -1297,6 +1404,9 @@ public struct AgentHookInstaller: Sendable {
             ;;
           pi)
             printf '%s\\n' "Pi"
+            ;;
+          antigravity)
+            printf '%s\\n' "Antigravity"
             ;;
           *)
             printf '%s\\n' "Agent"

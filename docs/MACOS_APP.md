@@ -79,7 +79,7 @@ actions as the menu:
 
 - install the privileged helper;
 - open Login Items when macOS requires approval;
-- install agent hooks for Claude Code, Cursor, Codex, Grok Build, and Pi;
+- install agent hooks for Claude Code, Cursor, Codex, Grok Build, Pi, and Antigravity;
 - optionally enable `Launch at Login`.
 
 The guide can be reopened from **Setup & Troubleshooting... → Setup Guide**.

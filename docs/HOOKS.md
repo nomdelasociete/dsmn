@@ -6,7 +6,7 @@ protection is active. Repeated hook renewals cannot bypass this block. Cooling d
 the old lease; a later hook may arm a new one only after heat is no longer critical.
 
 Use `dsmnctl` from hooks instead of spawning long stacks of `caffeinate`
-processes. The hook is agent-agnostic: Claude Code, Cursor, Codex, Grok Build, Pi, or
+processes. The hook is agent-agnostic: Claude Code, Cursor, Codex, Grok Build, Pi, Antigravity, or
 any future tool should call the same `dsmn-agent-hook.sh` contract.
 
 The menu bar app does not need to be open for hooks. The required piece is the
@@ -37,6 +37,7 @@ dsmnctl install-hooks cursor
 dsmnctl install-hooks codex
 dsmnctl install-hooks grok
 dsmnctl install-hooks pi
+dsmnctl install-hooks antigravity
 ```
 
 The installer writes the executable hook to:
@@ -56,6 +57,15 @@ Then it installs:
 - Codex: `~/.codex/hooks.json`
 - Grok Build: `~/.grok/hooks/dsmn.json`
 - Pi: `~/.pi/agent/extensions/dsmn.ts`
+- Antigravity CLI, app, and IDE: `~/.gemini/config/hooks.json`
+
+The installer also updates existing local T3 Code Antigravity profiles under
+`~/.t3/userdata/providers/antigravity/`. Re-run `dsmnctl install-hooks antigravity`
+after adding a T3 Code Antigravity profile. The installer adds the named
+`dsmn-keep-awake` hook for `SessionStart`, `PreInvocation`, `PreToolUse`, and
+`PostToolUse`. Start a fresh conversation or reconnect the provider if an
+already-running session does not pick up the hooks. The Antigravity CLI lists
+loaded hooks under `/hooks`.
 
 Cursor hooks use Cursor's native `hooks.json` schema (`version` plus per-event
 `command` entries) on `sessionStart`, `beforeSubmitPrompt`, `preToolUse`, and
@@ -106,7 +116,7 @@ dsmnctl uninstall-hooks claude
 dsmnctl uninstall-hooks all --json
 ```
 
-`uninstall-hooks` with no target or `all` removes Claude, Cursor, Codex, Grok, and Pi
+`uninstall-hooks` with no target or `all` removes Claude, Cursor, Codex, Grok, Pi, and Antigravity
 entries and deletes `~/.dsmn/dsmn-agent-hook.sh`. A partial target uninstall
 leaves the shared script in place for the remaining agents.
 
