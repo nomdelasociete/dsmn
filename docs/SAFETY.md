@@ -32,13 +32,13 @@ does not clear other apps' sleep assertions.
 ## Activation model
 
 Sleep prevention is driven by a **manual timer** (`manualUntil`), not by
-detected agent processes. Running Claude, Codex, Cursor, Grok Build, or Pi alone does
-not keep the Mac awake.
+detected agent processes. Opening an agent app or CLI alone does not keep the Mac awake.
 
 Agent hooks call `dsmnctl manual --extend-only` on session and tool events. Each
 call renews the current lease up to the configured maximum; renewals are not
 additive and never shorten a longer timer already in effect. When tool activity
 stops, the timer expires and the helper releases the power lock.
+Antigravity's pre-invocation hook also renews the lease for turns that use no tools.
 
 The menu's **Add time** is a separate, additive operation. The helper reads the
 current persisted deadline and adds the requested duration while holding its

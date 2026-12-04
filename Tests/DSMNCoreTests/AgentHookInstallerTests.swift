@@ -3,6 +3,170 @@ import TOMLKit
 @testable import DSMNCore
 
 final class AgentHookInstallerTests: XCTestCase {
+    func testAntigravityHookLifecyclePreservesOtherNamedHooks() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let path = home.appendingPathComponent(".gemini/config/hooks.json")
+        let profilePath = home.appendingPathComponent(".t3/userdata/providers/antigravity/test-profile/config/hooks.json")
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: profilePath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let unrelated = ["enabled": false]
+        try Data(#"{"other-hook":{"enabled":false}}"#.utf8).write(to: path)
+        let installer = AgentHookInstaller(homeDirectory: home)
+        let target = try AgentHookTarget.parse("antigravity")
+
+        XCTAssertEqual(try installer.inspect(targets: [target]).targets.first?.status, .missing)
+        XCTAssertEqual(try installer.install(targets: [target]).first?.changed, true)
+        let root = try readJSON(path)
+        let hook = try XCTUnwrap(root["dsmn-keep-awake"] as? [String: [[String: Any]]])
+        XCTAssertEqual(Set(hook.keys), ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse"])
+        for event in ["SessionStart", "PreInvocation"] {
+            let command = try XCTUnwrap(hook[event]?.first?["command"] as? String)
+            XCTAssertTrue(command.contains("dsmn-agent-hook.sh"))
+            XCTAssertTrue(command.hasSuffix("/usr/bin/printf '%s' '{}'"))
+        }
+        for event in ["PreToolUse", "PostToolUse"] {
+            let group = try XCTUnwrap(hook[event]?.first)
+            XCTAssertEqual(group["matcher"] as? String, "*")
+            let command = try XCTUnwrap((group["hooks"] as? [[String: Any]])?.first?["command"] as? String)
+            let response = event == "PreToolUse" ? #"{"decision":"allow"}"# : "{}"
+            XCTAssertTrue(command.hasSuffix("/usr/bin/printf '%s' '\(response)'"))
+        }
+        XCTAssertEqual(root["other-hook"] as? [String: Bool], unrelated)
+        XCTAssertEqual(try readJSON(profilePath) as NSDictionary, ["dsmn-keep-awake": hook] as NSDictionary)
+        XCTAssertEqual(try installer.inspect(targets: [target]).targets.first?.status, .current)
+        XCTAssertEqual(try installer.install(targets: [target]).first?.changed, false)
+        XCTAssertEqual(try installer.uninstall(targets: [target]).first?.changed, true)
+        XCTAssertEqual(try readJSON(path) as? [String: [String: Bool]], ["other-hook": unrelated])
+        XCTAssertTrue(try readJSON(profilePath).isEmpty)
+        XCTAssertEqual(try installer.uninstall(targets: [target]).first?.changed, false)
+    }
+
+    func testAntigravityInspectionFindsProfileHookWithoutGlobalFile() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let profile = home.appendingPathComponent(".t3/userdata/providers/antigravity/test-profile/config")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let installer = AgentHookInstaller(homeDirectory: home)
+        _ = try installer.install(targets: [.antigravity])
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".gemini/config/hooks.json"))
+
+        let inspection = try installer.inspect(targets: [.antigravity])
+        XCTAssertEqual(inspection.targets.first?.status, .outdated)
+        XCTAssertEqual(inspection.installedTargetCount, 1)
+        XCTAssertTrue(inspection.needsUpdate)
+    }
+
+    func testAntigravityToolResponseDoesNotWaitForKeepAwakeScript() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let installer = AgentHookInstaller(homeDirectory: home)
+        _ = try installer.install(targets: [.antigravity])
+        let started = home.appendingPathComponent(".dsmn/started")
+        let release = home.appendingPathComponent(".dsmn/release")
+        defer { FileManager.default.createFile(atPath: release.path, contents: nil) }
+        let stub = """
+        #!/bin/sh
+        cd -- "$(dirname "$0")" || exit 1
+        cat >received
+        touch started
+        for attempt in 1 2 3 4 5; do
+          test -f release && exit 0
+          sleep 1
+        done
+        touch timed-out
+        exit 1
+        """
+        try Data(stub.utf8).write(to: installer.hookScriptPath)
+        let root = try readJSON(home.appendingPathComponent(".gemini/config/hooks.json"))
+        let hook = try XCTUnwrap(root["dsmn-keep-awake"] as? [String: [[String: Any]]])
+        let handlers = try XCTUnwrap(hook["PreToolUse"]?.first?["hooks"] as? [[String: Any]])
+        let command = try XCTUnwrap(handlers.first?["command"] as? String)
+        let task = Process()
+        let input = Pipe()
+        let output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", command]
+        task.standardInput = input
+        task.standardOutput = output
+        let payload = Data(#"{"hookEventName":"PreToolUse"}"#.utf8)
+
+        try task.run()
+        input.fileHandleForWriting.write(payload)
+        try input.fileHandleForWriting.close()
+        let response = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: response) as? [String: String], ["decision": "allow"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: started.deletingLastPathComponent().appendingPathComponent("timed-out").path))
+        let deadline = Date().addingTimeInterval(2)
+        while !FileManager.default.fileExists(atPath: started.path), Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(try Data(contentsOf: started.deletingLastPathComponent().appendingPathComponent("received")), payload)
+    }
+
+    func testAntigravityRefusesToReplaceOrRemoveUnownedEntry() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let path = home.appendingPathComponent(".gemini/config/hooks.json")
+        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let unrelated = Data(#"{"dsmn-keep-awake":{"SessionStart":[{"command":"./my-setup.sh"}]}}"#.utf8)
+        try unrelated.write(to: path)
+        let installer = AgentHookInstaller(homeDirectory: home)
+
+        XCTAssertThrowsError(try installer.install(targets: [.antigravity]))
+        XCTAssertEqual(try installer.inspect(targets: [.antigravity]).targets.first?.status, .missing)
+        XCTAssertEqual(try installer.uninstall(targets: [.antigravity]).first?.changed, false)
+        XCTAssertEqual(try Data(contentsOf: path), unrelated)
+    }
+
+    func testAntigravityAcceptsT3ProfileAliasToGlobalHooks() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let global = home.appendingPathComponent(".gemini/config/hooks.json")
+        let profile = home.appendingPathComponent(".t3/userdata/providers/antigravity/test-profile/config/hooks.json")
+        try FileManager.default.createDirectory(at: profile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let installer = AgentHookInstaller(homeDirectory: home)
+        _ = try installer.install(targets: [.antigravity])
+        try FileManager.default.removeItem(at: profile)
+        try FileManager.default.createSymbolicLink(at: profile, withDestinationURL: global)
+
+        XCTAssertEqual(try installer.inspect(targets: [.antigravity]).targets.first?.status, .current)
+        XCTAssertEqual(try installer.install(targets: [.antigravity]).first?.changed, false)
+        XCTAssertEqual(try installer.uninstall(targets: [.antigravity]).first?.changed, true)
+        XCTAssertTrue(try readJSON(global).isEmpty)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: profile.path), global.path)
+    }
+
+    func testAntigravityInstallationReportsPartialProgress() throws {
+        let home = temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let profile = home.appendingPathComponent(".t3/userdata/providers/antigravity/test-profile/config")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let profileHooks = profile.appendingPathComponent("hooks.json")
+        try Data("{}".utf8).write(to: profileHooks)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: profile.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: profile.path) }
+        guard !FileManager.default.isWritableFile(atPath: profile.path) else {
+            throw XCTSkip("An elevated test runner can write to the read-only profile directory")
+        }
+        let installer = AgentHookInstaller(homeDirectory: home)
+
+        let partial = try XCTUnwrap(installer.installReportingFailures(targets: [.antigravity]).first)
+        XCTAssertFalse(partial.succeeded)
+        XCTAssertTrue(partial.changed)
+        let profilePath = "/\(home.lastPathComponent)/.t3/userdata/providers/antigravity/test-profile/config/hooks.json"
+        XCTAssertTrue(partial.path.hasSuffix(profilePath))
+        XCTAssertNotNil(try readJSON(home.appendingPathComponent(".gemini/config/hooks.json"))["dsmn-keep-awake"])
+        XCTAssertTrue(try readJSON(profileHooks).isEmpty)
+
+        let retry = try XCTUnwrap(installer.installReportingFailures(targets: [.antigravity]).first)
+        XCTAssertFalse(retry.succeeded)
+        XCTAssertFalse(retry.changed)
+        XCTAssertThrowsError(try installer.install(targets: [.antigravity]))
+    }
+
     func testCodexInstallationPreservesCommentedFeatureHeader() throws {
         let home = temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -272,7 +436,7 @@ final class AgentHookInstallerTests: XCTestCase {
         let installer = AgentHookInstaller(homeDirectory: home, dsmnctlPath: "/Applications/dsmn.app/Contents/Library/Helpers/dsmnctl")
         let reports = try installer.install()
 
-        XCTAssertEqual(Set(reports.map(\.target)), Set(["claude", "cursor", "codex", "grok", "pi"]))
+        XCTAssertEqual(Set(reports.map(\.target)), Set(AgentHookTarget.allCases.map(\.rawValue)))
         let hookScriptURL = home.appendingPathComponent(".dsmn/dsmn-agent-hook.sh")
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: hookScriptURL.path))
         let hookScript = try String(contentsOf: hookScriptURL, encoding: .utf8)
@@ -408,16 +572,16 @@ final class AgentHookInstallerTests: XCTestCase {
         }
 
         let installer = AgentHookInstaller(homeDirectory: home, dsmnctlPath: "/tmp/dsmnctl")
-        _ = try installer.install(targets: [.claude, .cursor, .codex, .grok, .pi])
+        _ = try installer.install()
 
         let inspection = try installer.inspect()
 
         XCTAssertTrue(inspection.isCurrent)
         XCTAssertFalse(inspection.needsUpdate)
         XCTAssertEqual(inspection.hookScriptStatus, .current)
-        XCTAssertEqual(inspection.currentTargetCount, 5)
-        XCTAssertEqual(inspection.installedTargetCount, 5)
-        XCTAssertEqual(inspection.targets.map(\.status), [.current, .current, .current, .current, .current])
+        XCTAssertEqual(inspection.currentTargetCount, AgentHookTarget.allCases.count)
+        XCTAssertEqual(inspection.installedTargetCount, AgentHookTarget.allCases.count)
+        XCTAssertTrue(inspection.targets.allSatisfy { $0.status == .current })
     }
 
     func testInspectReportsOutdatedSharedHookScript() throws {
@@ -453,7 +617,7 @@ final class AgentHookInstallerTests: XCTestCase {
         }
 
         let installer = AgentHookInstaller(homeDirectory: home, dsmnctlPath: "/tmp/dsmnctl")
-        _ = try installer.install(targets: [.claude, .cursor, .codex, .grok, .pi])
+        _ = try installer.install()
 
         let hookScriptURL = home.appendingPathComponent(".dsmn/dsmn-agent-hook.sh")
         try "#!/usr/bin/env bash\n/usr/bin/caffeinate -is -t 600\n".write(
@@ -463,7 +627,7 @@ final class AgentHookInstallerTests: XCTestCase {
         )
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookScriptURL.path)
 
-        let reports = installer.installReportingFailures(targets: [.claude, .cursor, .codex, .grok, .pi])
+        let reports = installer.installReportingFailures()
 
         XCTAssertTrue(reports.allSatisfy(\.succeeded))
         XCTAssertTrue(reports.allSatisfy(\.changed))
@@ -600,6 +764,7 @@ final class AgentHookInstallerTests: XCTestCase {
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".grok/hooks/dsmn.json").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".pi/agent/extensions/dsmn.ts").path))
+        XCTAssertNil(try readJSON(home.appendingPathComponent(".gemini/config/hooks.json"))["dsmn-keep-awake"])
         XCTAssertTrue(hookCommands(in: try readJSON(home.appendingPathComponent(".cursor/hooks.json")))
             .filter { $0.contains("dsmn-agent-hook.sh") }.isEmpty)
     }
