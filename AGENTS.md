@@ -216,8 +216,8 @@ For merges changing the native app or its distributed resources, use the project
 public artifact verification flow. The command lives at
 `.claude/commands/release-dsmn.md`.
 
-A merge to `main` that changes `website/**` deploys the Cloudflare Worker
-`dsmn-website` on account NOM DE LA SOCIETE. `.github/workflows/website.yml`
+A merge to `main` that changes `website/**` or `.woodpecker/website.yml` deploys the Cloudflare Worker
+`dsmn-website` on account NOM DE LA SOCIETE. `.woodpecker/website.yml`
 runs the tests and `npx wrangler deploy`. Native-only merges do not deploy the
 site and do not need a website version bump. Do not run `cloudflare deploy`.
 Release uploads and the manual deploy command are in `website/DEPLOYMENT.md`.
