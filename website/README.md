@@ -55,7 +55,7 @@ It also exposes the release URLs used by Sparkle and the Download buttons:
 ## Deploy
 
 This directory is part of the dsmn monorepo. See [DEPLOYMENT.md](DEPLOYMENT.md).
-A merge to `main` that changes `website/` or `.github/workflows/website.yml` deploys the Cloudflare Worker.
+A merge to `main` that changes `website/` or `.woodpecker/website.yml` deploys the Cloudflare Worker.
 A merge that changes neither path does not.
 
 ## Analytics

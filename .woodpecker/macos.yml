@@ -1,0 +1,23 @@
+when:
+  - event: push
+    branch: main
+  - event: pull_request
+
+labels:
+  platform: darwin/arm64
+
+steps:
+  - name: validate
+    image: bash
+    commands:
+      - |
+        set -euo pipefail
+        brew install xcodegen
+        swift --version
+        swift test 2>&1 | tee /tmp/dsmn-swift-test.log
+        xcodegen generate
+        xcodebuild -project dsmn.xcodeproj -scheme dsmn -configuration Debug \
+          -destination 'platform=macOS' -derivedDataPath /tmp/dsmn-DerivedData \
+          CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= ENABLE_HARDENED_RUNTIME=NO \
+          build 2>&1 | tee /tmp/dsmn-xcodebuild.log
+        ./scripts/verify_bundle.sh /tmp/dsmn-DerivedData/Build/Products/Debug/dsmn.app
