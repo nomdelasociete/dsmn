@@ -2,11 +2,13 @@ when:
   - event: push
     branch: main
     path:
+      on_empty: false
       include:
         - website/**
         - .woodpecker/website.yml
   - event: pull_request
     path:
+      on_empty: false
       include:
         - website/**
         - .woodpecker/website.yml
